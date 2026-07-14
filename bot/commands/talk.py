@@ -24,10 +24,12 @@ import asyncio
 import io
 import logging
 import os
+import re
 import tempfile
 import wave
 
 import discord
+import httpx
 from discord.ext import voice_recv
 
 from bot.clients.llm_client import llm_client
@@ -37,6 +39,27 @@ from bot.commands.character import build_character_system_prompt
 from bot.config import config
 
 logger = logging.getLogger(__name__)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Splits a reply into sentence-sized chunks for pipelined synthesis+playback (see
+    _generate_and_play). Naive regex split on sentence-ending punctuation followed by
+    whitespace — doesn't special-case abbreviations like "Mr." but that's an acceptable
+    trade-off: replies here are short casual chat lines (~1-2 sentences, capped by the system
+    prompt — see bot/commands/character.py), not formal text full of abbreviations, and an
+    occasional extra micro-pause from an over-split abbreviation is harmless compared to the
+    alternative this replaces (one big un-splittable block that could take minutes to
+    synthesize on CPU-only hardware before anything played at all). Always returns at least one
+    chunk (the whole text) if there's no sentence-ending punctuation to split on, or if the
+    input is otherwise unsplittable.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    return parts or [text]
 
 
 def _normalize_pcm(pcm: bytes, *, target_peak: float = 0.9, max_gain: float = 12.0) -> bytes:
@@ -155,81 +178,118 @@ async def _generate_and_play(session, vc, user_text: str, thinking_msg: discord.
         content=f"**You:** {user_text}\n🔊 {session.character_name} is voicing the reply...", view=None
     )
 
-    audio_bytes = await synthesize_speech(reply_text, character_id=session.character_id)
-
-    # Write to a real temp file instead of piping io.BytesIO into ffmpeg's stdin (pipe=True).
-    # Old approach: FFmpegPCMAudio(io.BytesIO(...), pipe=True) — discord.py spawns a background
-    # thread that reads from the BytesIO in chunks and writes them into ffmpeg's stdin pipe.
-    # This is a known source of intermittent early cutoffs in discord.py + ffmpeg setups
-    # (reported as only part of a reply being audible, especially on Windows) due to
-    # buffering/thread-timing interactions between that writer thread and ffmpeg's own
-    # stdin-reading loop. Writing the complete audio to disk first and having ffmpeg open it
-    # as a real file removes that whole class of pipe-timing issue — ffmpeg reads a fully
-    # written, complete file rather than racing a live writer thread.
+    # --- Architecture fix, not just a longer timeout --------------------------------------
+    # Old flow: the ENTIRE reply was sent to GPT-SoVITS as one atomic synthesis call, and
+    # nothing played until that single call fully finished. On CPU-only hardware that meant
+    # (a) the AI stayed silent for the whole time it took to render every sentence, easily
+    # minutes for a longer reply, (b) any hiccup in that one big call lost the ENTIRE reply's
+    # audio, not just the affected part, and (c) it was still dependent on GPT-SoVITS's own
+    # internal multi-sentence splitting/concatenation to keep every sentence intact — which is
+    # what caused the earlier "only the last sentence got spoken" bug in the first place.
     #
-    # executable=config.ffmpeg_path instead of relying on plain "ffmpeg" (which depends on
-    # PATH), because PATH entries just added via winget often aren't visible to processes
-    # that were already running, or ones launched from an old shortcut. Setting an absolute
-    # path directly in .env (FFMPEG_PATH) fixes this permanently without needing to open a
-    # fresh terminal every time.
-    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    tmp.write(audio_bytes)
-    tmp.close()
-
-    # Bug fixed here: playback runs on a background thread inside discord.py's voice player,
-    # so if ffmpeg fails AFTER vc.play() has already returned (e.g. it can't decode the file,
-    # or gets killed), the only place that error used to show up was logger.exception() in the
-    # server's own terminal — the Discord message below always got edited to show the full text
-    # reply regardless, so from the user's side it looked like "the AI replied" with silent,
-    # unexplained missing audio every time this happened. Capturing the running loop here lets
-    # the after= callback (which runs off-loop) safely post a real error back into the channel
-    # via asyncio.run_coroutine_threadsafe, so playback failures are never silent again.
+    # New flow: split the reply into sentences on the bot side *before* it ever reaches TTS,
+    # then pipeline synthesis and playback — the next sentence's audio is generated in the
+    # background while the current sentence is already playing, instead of doing everything
+    # strictly one-after-another. This makes the character start speaking almost immediately
+    # (only has to wait for ONE short sentence, not the whole reply), keeps every individual
+    # /synthesize call small enough that it's nowhere near the timeout ceiling regardless of
+    # total reply length, and removes any dependency on GPT-SoVITS's internal splitting since
+    # every chunk sent to it is already a single, atomic sentence.
+    sentences = _split_sentences(reply_text)
     loop = asyncio.get_running_loop()
 
-    def _cleanup_tmp(error: Exception | None) -> None:
-        if error:
-            logger.exception("Playback error", exc_info=error)
-            asyncio.run_coroutine_threadsafe(
-                thinking_msg.channel.send(
-                    f"⚠️ {session.character_name}'s voice failed to play (ffmpeg/audio error) — "
-                    f"the reply text above is correct, but no audio was produced. "
-                    f"Check the bot's terminal log for the full traceback."
-                ),
-                loop,
+    async def _synth_chunk(sentence: str) -> bytes | None:
+        try:
+            return await synthesize_speech(sentence, character_id=session.character_id)
+        except httpx.TimeoutException:
+            logger.warning(
+                "TTS chunk timed out (character_id=%s, sentence=%r) — even a single-sentence "
+                "chunk didn't finish in time; local-gpu-service may be overloaded or stuck",
+                session.character_id, sentence,
             )
-        try:
-            os.remove(tmp.name)
-        except OSError:
-            pass  # already removed, or Windows still holding a handle briefly — harmless either way
+            return None
+        except Exception:
+            logger.exception("TTS chunk failed (character_id=%s, sentence=%r)", session.character_id, sentence)
+            return None
 
-    # Bug fixed here too: if a previous turn's audio was still playing when a new turn starts
-    # (e.g. two people spoke in the same listen cycle, or a reply came back slower than usual),
-    # vc.play() raises discord.ClientException("Already playing audio.") — which used to abort
-    # the whole turn with a generic "⚠️ An error occurred while generating the reply" and no
-    # audio at all. Stopping any in-flight playback first makes back-to-back turns reliable
-    # instead of silently failing whenever they overlap.
-    if vc.is_playing() or vc.is_paused():
-        vc.stop()
+    # Prefetch sentence 0's audio right away so playback can start the moment it's ready,
+    # without waiting an extra loop-iteration for the fetch to even begin.
+    next_chunk_task = asyncio.create_task(_synth_chunk(sentences[0]))
+    failed_sentences: list[str] = []
+    played_any = False
 
-    try:
-        source = discord.FFmpegPCMAudio(tmp.name, executable=config.ffmpeg_path)
-        vc.play(source, after=_cleanup_tmp)
-    except Exception:
-        logger.exception("Failed to start voice playback (character_id=%s)", session.character_id)
+    for i, sentence in enumerate(sentences):
+        audio_bytes = await next_chunk_task
+        # Start the NEXT sentence's synthesis now, concurrently with this chunk's playback below
+        # — this overlap is what actually shortens total wall-clock time versus doing everything
+        # strictly in sequence (synthesize chunk i+1 while chunk i is being heard).
+        if i + 1 < len(sentences):
+            next_chunk_task = asyncio.create_task(_synth_chunk(sentences[i + 1]))
+
+        if audio_bytes is None:
+            failed_sentences.append(sentence)
+            continue
+
+        # Real temp file instead of piping io.BytesIO into ffmpeg's stdin (pipe=True) — the old
+        # pipe=True approach spawns a background thread that races ffmpeg's own stdin-reading
+        # loop and was a known source of intermittent early cutoffs on Windows. executable=
+        # config.ffmpeg_path (an absolute path from .env) instead of plain "ffmpeg", since PATH
+        # entries added via winget often aren't visible to already-running processes.
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.write(audio_bytes)
+        tmp.close()
+
+        def _make_after(tmp_path: str):
+            def _after(error: Exception | None) -> None:
+                if error:
+                    logger.exception("Playback error", exc_info=error)
+                    asyncio.run_coroutine_threadsafe(
+                        thinking_msg.channel.send(
+                            f"⚠️ Part of {session.character_name}'s reply failed to play "
+                            "(ffmpeg/audio error) — see the bot's terminal log."
+                        ),
+                        loop,
+                    )
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass  # already removed, or Windows briefly holding a handle — harmless
+            return _after
+
+        # discord.py's voice client can only play one AudioSource at a time, so chunks still
+        # play back strictly in order — only the SYNTHESIS step above is pipelined/overlapped,
+        # not playback itself. Guards against "Already playing audio." if a previous chunk
+        # (or a leftover from a prior turn) hasn't fully finished yet.
+        while vc.is_playing() or vc.is_paused():
+            await asyncio.sleep(0.1)
+
         try:
-            os.remove(tmp.name)
-        except OSError:
-            pass
+            source = discord.FFmpegPCMAudio(tmp.name, executable=config.ffmpeg_path)
+            vc.play(source, after=_make_after(tmp.name))
+            played_any = True
+        except Exception:
+            logger.exception("Failed to start voice playback for chunk (character_id=%s)", session.character_id)
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+            failed_sentences.append(sentence)
+
+    if failed_sentences and not played_any:
         await thinking_msg.edit(
             content=(
                 f"**You:** {user_text}\n**{session.character_name}:** {reply_text}\n"
-                "⚠️ Voice playback could not start (ffmpeg error) — see the bot's terminal log."
+                "⚠️ Voice synthesis failed for this whole reply (see the bot's terminal log) — text only this time"
             ),
             view=None,
         )
         return
 
-    await thinking_msg.edit(content=f"**You:** {user_text}\n**{session.character_name}:** {reply_text}", view=None)
+    note = ""
+    if failed_sentences:
+        note = f"\n⚠️ {len(failed_sentences)}/{len(sentences)} sentence(s) failed to voice (see terminal log) — the rest played fine"
+
+    await thinking_msg.edit(content=f"**You:** {user_text}\n**{session.character_name}:** {reply_text}{note}", view=None)
 
 
 async def _run_turn(session, vc, user_text: str, channel: discord.abc.Messageable) -> None:
@@ -250,6 +310,23 @@ async def _run_turn(session, vc, user_text: str, channel: discord.abc.Messageabl
         await task
     except asyncio.CancelledError:
         await thinking_msg.edit(content=f"**You:** {user_text}\n⏹️ Cancelled", view=None)
+    except httpx.TimeoutException:
+        # Bug fixed here: this used to fall through to the generic "An error occurred" message
+        # below, which reads like something crashed. In practice this specific exception means
+        # GPT-SoVITS is just slow on CPU-only hardware and didn't finish inside the client's
+        # timeout window (see bot/clients/modal_client.py — raised 120s -> 300s after hitting
+        # this for real) — the server is very likely still fine, just not done yet. Distinguishing
+        # this from a real crash avoids scaring the user into thinking the bot is broken every
+        # time a reply just takes a while.
+        logger.warning("TTS/STT request timed out (character_id=%s) — local-gpu-service may just be slow on this hardware", session.character_id)
+        await thinking_msg.edit(
+            content=(
+                f"**You:** {user_text}\n⏱️ {session.character_name} took too long to respond "
+                "(voice synthesis is slow on CPU-only hardware, especially for longer replies) — "
+                "this isn't a crash, just try again or ask for a shorter reply"
+            ),
+            view=None,
+        )
     except Exception:
         logger.exception("Generation failed")
         await thinking_msg.edit(

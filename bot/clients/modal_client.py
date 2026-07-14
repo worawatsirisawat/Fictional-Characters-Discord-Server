@@ -16,11 +16,14 @@ from bot.config import config
 
 logger = logging.getLogger(__name__)
 
-_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
-# 120s (not the original 30s) because TTS (GPT-SoVITS) runs on CPU only (no GPU/CUDA),
-# which is much slower than GPU — a long sentence can easily take more than 30s to
-# synthesize, which used to trigger httpx.ReadTimeout and cut off the wait even though
-# the server was still processing (not hung, just slow).
+_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+# 300s (raised again from 120s) — 120s was still occasionally too short: since the cut0 fix
+# forces GPT-SoVITS to synthesize a whole reply as one atomic block instead of splitting it
+# into faster pieces (see local-gpu-service/tts_server.py::GPT_SOVITS_TEXT_SPLIT_METHOD), a
+# longer-than-usual reply on CPU-only hardware can legitimately take a few minutes, not just
+# tens of seconds. This was a real httpx.ReadTimeout hit in practice, not a hang — the server
+# was still working, the client just gave up waiting first. 300s gives real headroom without
+# waiting forever if the server has actually crashed (still bounded, not infinite).
 
 # Shared client (module-level singleton) — previously a new httpx.AsyncClient() was
 # created on every request, which meant a fresh TCP handshake every time even when
