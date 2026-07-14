@@ -1,0 +1,11 @@
+fastapi>=0.110.0
+uvicorn>=0.29.0
+faster-whisper>=1.0.0
+onnxruntime  # used by vad_filter=True in stt_server.py (Silero VAD) — skips silent segments faster
+torch>=2.2.0
+torchaudio>=2.2.0
+soundfile
+huggingface_hub
+# Piper TTS — the current default engine of tts_server.py (very fast on CPU, see README Piper section)
+# install into the same venv that will run tts_server.py (venv-tts if GPT-SoVITS opt-in is still in use)
+piper-tts>=1.2.0

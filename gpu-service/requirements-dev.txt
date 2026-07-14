@@ -1,0 +1,2 @@
+# used to run the modal CLI from a dev machine (not the image's requirements)
+modal>=0.63.0

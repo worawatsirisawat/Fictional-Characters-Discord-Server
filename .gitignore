@@ -1,0 +1,42 @@
+# --- Secrets — never commit these ---
+.env
+.env.*
+!.env.example
+local-gpu-service/.env
+local-gpu-service/.env.*
+!local-gpu-service/.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# --- Virtual environments ---
+venv/
+venv-tts/
+.venv/
+env/
+
+# --- Vendored third-party libraries (huge, not our code — install separately per README) ---
+GPT-SoVITS/
+local-gpu-service/GPT-SoVITS/
+local-gpu-service/piper_voices/
+
+# --- Runtime data / generated at runtime, not source ---
+data-pipeline/characters/*_voice/
+memory_dumps/
+session_logs/
+data-pipeline/.wrangler/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Logs ---
+*.log

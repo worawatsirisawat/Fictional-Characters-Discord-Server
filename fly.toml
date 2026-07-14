@@ -1,0 +1,26 @@
+app = "discord-voice-ai-bot"
+primary_region = "sin"  # เปลี่ยนตาม region ที่ใกล้ผู้ใช้จริงสุด
+
+[build]
+  dockerfile = "bot/Dockerfile"
+
+[env]
+  LLM_BASE_URL = "https://ai.hackclub.com/proxy/v1"
+  LLM_MODEL = "qwen/qwen3-32b"
+  CF_VECTORIZE_INDEX = "characters-index"
+  CF_EMBEDDING_MODEL = "@cf/baai/bge-base-en-v1.5"
+  SUMMARIZE_EVERY_N_TURNS = "5"
+  TALK_RECORD_SECONDS = "6"
+  MEMORY_DUMP_DIR = "/data/memory_dumps"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[mounts]
+  source = "bot_data"
+  destination = "/data"
+
+# Secrets ที่ต้องตั้งแยกด้วย `fly secrets set` (ห้ามใส่ในไฟล์นี้):
+# DISCORD_BOT_TOKEN, HACKCLUB_API_KEY, MODAL_STT_URL, MODAL_TTS_URL,
+# CF_ACCOUNT_ID, CF_API_TOKEN
